@@ -77,6 +77,27 @@ void onWiFiGotIP(WiFiEvent_t event, WiFiEventInfo_t info) {
 
 /**
  * *******************************************************************
+ * @brief   start a station connection to the configured network
+ * @param   none
+ * @return  none
+ * *******************************************************************/
+static void beginWiFiStation() {
+  // Join the strongest AP of the SSID, not the first one found. The default
+  // WIFI_FAST_SCAN stops at the first match while walking the channels upwards,
+  // so in a multi-AP network the device joins whichever AP sits on the lowest
+  // channel it can still hear - here an AP one floor away at -83 dBm instead of
+  // the one in the same room - and an ESP32 station never roams away again.
+  // A full scan costs about 2 s per (re)connect, which is irrelevant at the
+  // backoff intervals checkWiFi() uses. The sort method already defaults to
+  // signal strength; it is set explicitly because it only applies to the full
+  // scan and the two belong together.
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.begin(config.wifi.ssid, config.wifi.password);
+}
+
+/**
+ * *******************************************************************
  * @brief   check WiFi connection and automatic reconnect
  * @param   none
  * @return  none
@@ -94,7 +115,7 @@ void checkWiFi() {
     // made an outage strictly worse than riding it out. Retry without a limit
     // instead, backing off so a long outage costs almost nothing.
     WiFi.mode(WIFI_STA);
-    WiFi.begin(config.wifi.ssid, config.wifi.password);
+    beginWiFiStation();
     WiFi.hostname(config.wifi.hostname);
     MDNS.begin(config.wifi.hostname);
     ESP_LOGI(TAG, "WiFi Mode STA - Trying connect to: %s (retry in %lu s)", config.wifi.ssid, wifiRetryDelay / 1000UL);
@@ -144,7 +165,7 @@ void setupWiFi() {
     // connect to configured wifi AP
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
-    WiFi.begin(config.wifi.ssid, config.wifi.password);
+    beginWiFiStation();
     WiFi.hostname(config.wifi.hostname);
     MDNS.begin(config.wifi.hostname);
     ESP_LOGI(TAG, "WiFi Mode STA - Trying connect to: %s", config.wifi.ssid);
