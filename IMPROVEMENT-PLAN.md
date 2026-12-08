@@ -613,6 +613,22 @@ and polar night told apart, which means a second sentinel out of
 `hourAngleSunrise()` and an explicit UI decision about what "no sunrise" should
 do.
 
+### D9 — WiFi joins the first AP it finds, not the strongest · `done`
+
+Not in the original survey; found on a live multi-AP network (Omada, one SSID on
+four APs). `WiFi.begin()` ran with the Arduino default `WIFI_FAST_SCAN`, which
+ends the scan at the first AP matching the SSID while walking the channels
+upwards. The controller, mounted upstairs next to an AP on channel 6, joined the
+downstairs AP on channel 1 instead and sat there at -83 dBm (as the AP hears it).
+An ESP32 station does not roam, so it stays on that AP until the link drops.
+
+`beginWiFiStation()` in `src/basics.cpp` now sets `WIFI_ALL_CHANNEL_SCAN` and
+`WIFI_CONNECT_AP_BY_SIGNAL` before `WiFi.begin()`, for both the first connect in
+`setupWiFi()` and every retry in `checkWiFi()`; ESP-IDF's own auto-reconnect
+reuses the same station config. The cost is a full scan, about 2 s, per
+(re)connect. Branch `fix/wifi-strongest-ap`. Builds warning-free; the AP choice
+itself can only be confirmed on the device.
+
 ---
 
 ## E. Build & infrastructure
