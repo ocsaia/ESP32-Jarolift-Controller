@@ -1,4 +1,9 @@
-# v1.9.0-ocsaia.1
+# v1.9.0-ocsaia.2
+
+## changes since v1.9.0-ocsaia.1
+
+- [FIX] WiFi joins the strongest AP of the SSID instead of the first one it finds
+  (IMPROVEMENT-PLAN.md D9, #49)
 
 Fork of dewenni/ESP32-Jarolift-Controller, based on upstream v1.9.0. What this
 fork changed, and which of it is verified on hardware, is in
