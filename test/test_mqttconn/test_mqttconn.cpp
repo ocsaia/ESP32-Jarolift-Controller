@@ -7,6 +7,9 @@
  * the stall check used to fire after every ordinary disconnect that followed a
  * session longer than 30 s, which nothing but the device log ever showed.
  *
+ * Also covered: what onMqttDisconnect() hands to loop() for the log, since the
+ * callback runs on the AsyncTCP task and must not format or log anything there.
+ *
  * The test plays the broker and the AsyncTCP task: it flips the fake client's
  * connected state and calls the callbacks mqtt.cpp registered, in the order the
  * real client would.
@@ -98,10 +101,10 @@ static void brokerAccepts() {
   mqtt_client.connectCb(false);
 }
 
-static void connectionEnds() {
+static void connectionEnds(AsyncMqttClientDisconnectReason reason = AsyncMqttClientDisconnectReason::TCP_DISCONNECTED) {
   fakeMqttConnecting() = false;
   fakeMqttConnected() = false;
-  mqtt_client.disconnectCb(AsyncMqttClientDisconnectReason::TCP_DISCONNECTED);
+  mqtt_client.disconnectCb(reason);
 }
 
 void setUp(void) {
@@ -123,6 +126,11 @@ void setUp(void) {
   mqttRetryDelay = MQTT_RECONNECT;
   mqttAttemptMs = 0;
   mqttReconnectTimer = muTimer();
+  snprintf(lastError, sizeof(lastError), "---");
+  mqttDisconnectCount = 0;
+  mqttSessionUp = false;
+  mqttLastHadSession = false;
+  mqttLastSessionMs = 0;
 }
 
 void tearDown(void) {}
@@ -199,6 +207,47 @@ static void test_an_attempt_that_never_resolves_is_forced_down() {
   TEST_ASSERT_EQUAL_INT_MESSAGE(2, fakeMqttAttempts(), "and starts a new attempt");
 }
 
+/* D I S C O N N E C T   R E P O R T I N G ************************************/
+
+// onMqttDisconnect() runs on the AsyncTCP task and only records. The text the
+// WebUI shows is written by loop(), which is also the only task that reads it.
+static void test_the_reason_is_formatted_in_loop_not_in_the_callback() {
+  mqttCyclic();
+  connectionEnds(AsyncMqttClientDisconnectReason::MQTT_NOT_AUTHORIZED);
+  TEST_ASSERT_EQUAL_STRING_MESSAGE("---", mqttGetLastError(), "the callback must not write the shared string");
+
+  mqttCyclic();
+  TEST_ASSERT_EQUAL_STRING("MQTT NOT AUTHORIZED", mqttGetLastError());
+}
+
+// With loop() blocked - a radio command takes seconds - several events can pile
+// up. The last one is reported and the count is consumed.
+static void test_the_last_of_several_disconnects_is_reported_once() {
+  mqttCyclic();
+  connectionEnds(AsyncMqttClientDisconnectReason::MQTT_SERVER_UNAVAILABLE);
+  connectionEnds(AsyncMqttClientDisconnectReason::TCP_DISCONNECTED);
+
+  mqttCyclic();
+  TEST_ASSERT_EQUAL_STRING("TCP DISCONNECTED", mqttGetLastError());
+  TEST_ASSERT_EQUAL_UINT32(0, mqttDisconnectCount);
+}
+
+// The log line says whether a session ended or an attempt failed, and how long
+// the session had lasted - the part that tells a keepalive drop on a live link
+// from a broker that refuses the connection.
+static void test_a_disconnect_records_whether_and_how_long_a_session_ran() {
+  mqttCyclic();
+  connectionEnds();
+  TEST_ASSERT_FALSE_MESSAGE(mqttLastHadSession, "a refused attempt ended no session");
+
+  runFor(MQTT_RECONNECT + 1000);
+  brokerAccepts();
+  testMillis += 3600UL * 1000UL;
+  connectionEnds();
+  TEST_ASSERT_TRUE_MESSAGE(mqttLastHadSession, "an accepted connection is a session");
+  TEST_ASSERT_EQUAL_UINT32(3600UL * 1000UL, mqttLastSessionMs);
+}
+
 int main(int, char **) {
   UNITY_BEGIN();
 
@@ -206,6 +255,10 @@ int main(int, char **) {
   RUN_TEST(test_a_disconnect_after_a_long_session_is_not_taken_for_a_stall);
   RUN_TEST(test_refused_attempts_are_never_taken_for_a_stall);
   RUN_TEST(test_an_attempt_that_never_resolves_is_forced_down);
+
+  RUN_TEST(test_the_reason_is_formatted_in_loop_not_in_the_callback);
+  RUN_TEST(test_the_last_of_several_disconnects_is_reported_once);
+  RUN_TEST(test_a_disconnect_records_whether_and_how_long_a_session_ran);
 
   return UNITY_END();
 }

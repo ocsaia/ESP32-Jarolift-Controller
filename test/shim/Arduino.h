@@ -93,3 +93,13 @@ extern bool testLogEcho;
 #define ESP_LOGI(tag, fmt, ...) TEST_LOG("I", tag, fmt, ##__VA_ARGS__)
 #define ESP_LOGD(tag, fmt, ...) TEST_LOG("D", tag, fmt, ##__VA_ARGS__)
 #define ESP_LOGV(tag, fmt, ...) TEST_LOG("V", tag, fmt, ##__VA_ARGS__)
+
+// ---------------------------------------------------------------------------
+// FreeRTOS spinlock. A module that hands data from a callback task to loop()
+// guards it with one. The tests run on a single thread, so a critical section
+// has nothing to exclude; the type and the macros only have to compile.
+// ---------------------------------------------------------------------------
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL(mux) ((void)(mux))
+#define portEXIT_CRITICAL(mux) ((void)(mux))
