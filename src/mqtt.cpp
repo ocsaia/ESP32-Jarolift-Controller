@@ -183,7 +183,15 @@ void mqttSetup() {
   // same buffer for the birth message guarantees the two cannot disagree.
   snprintf(mqttStatusTopic, sizeof(mqttStatusTopic), "%s/status", config.mqtt.topic);
   mqtt_client.setWill(mqttStatusTopic, 0, true, "offline");
-  mqtt_client.setKeepAlive(10);
+  // The broker drops a client it has heard nothing from for 1.5x the keepalive
+  // (MQTT 3.1.1, 3.1.2.10) and publishes the last will. At 10 s that window was
+  // 15 s, so a short burst of lost frames on a weak WiFi link - with the
+  // association intact - was enough to mark every entity unavailable. 30 s gives
+  // a 45 s window. The cost is that a device that really vanished is reported
+  // offline 30 s later than before. On the device side the value also bounds
+  // the connect phase: AsyncMqttClient arms the TCP receive timeout with it
+  // until CONNACK, then disarms it.
+  mqtt_client.setKeepAlive(MQTT_KEEPALIVE);
   mqtt_client.connected();
 
   ESP_LOGI(TAG, "MQTT setup done!");
