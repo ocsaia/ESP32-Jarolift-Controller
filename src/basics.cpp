@@ -23,7 +23,10 @@ SPIClass *SPI_2;
 s_espInfo espInfo;
 
 static muTimer wifiReconnectTimer = muTimer(); // timer for reconnect delay
+// Both owned by loop(): checkWiFi() is the only reader and writer.
 static unsigned long wifiRetryDelay = WIFI_RECONNECT;
+static uint32_t wifiAwaitingIpSinceMs = 0; // when checkWiFi() first saw an association without an address
+static bool wifiAwaitingIp = false;
 static const char *TAG = "SETUP"; // LOG TAG
 
 /**
@@ -47,7 +50,8 @@ void ntpSetup() {
  * @return  none
  * *******************************************************************/
 void onWiFiStationConnected(WiFiEvent_t event, WiFiEventInfo_t info) {
-  wifiRetryDelay = WIFI_RECONNECT; // a successful association resets the backoff
+  // The backoff is not reset here any more but in checkWiFi(), once the station
+  // has an address - see the comment there.
   ESP_LOGI(TAG, "Connected to AP successfully!");
 }
 
@@ -105,7 +109,41 @@ static void beginWiFiStation() {
 void checkWiFi() {
 
   // Ethernet is also not connected - so we need to establish WiFi
-  if (wifiReconnectTimer.delayOnTrigger((!wifi.connected && !eth.connected), wifiRetryDelay)) {
+  bool linkDown = !wifi.connected && !eth.connected;
+
+  // The backoff restarts once the station has an address. It used to restart
+  // on association, in onWiFiStationConnected(), and that threw away the very
+  // connection it was rewarding: the timer below still measured from the
+  // previous attempt, so an association that came more than 30 s after it found
+  // the freshly reset delay already elapsed, and the next loop() pass called
+  // WiFi.begin() - associated, but before DHCP had finished. Arduino-ESP32 3.x
+  // disconnects an associated station before it connects again, so the link
+  // went straight back down and only the attempt after that, on a fresh timer,
+  // stuck. The device log showed it on every recovery from a longer outage:
+  // "Connected to AP successfully!" and one second later "WiFi-Disconnected".
+  if (!linkDown) {
+    wifiRetryDelay = WIFI_RECONNECT;
+  }
+
+  // Associated without an address yet means DHCP is running, and a retry now
+  // would tear the association down for the reason above. With the reset fixed
+  // this is still reachable - an association that lands just before the timer
+  // runs out. WiFi.STA.connected() is the association bit the core keeps in its
+  // event group, so it is safe to read from loop(). The grace is bounded: an
+  // association that never gets an address, or one that lost it (LOST_IP), is
+  // still retried. The timer below is not evaluated during the grace, so it only
+  // starts counting once the grace is over - a lost lease is retried after
+  // WIFI_DHCP_GRACE plus the backoff, 45 s, where it used to be 30 s.
+  bool awaitingIp = linkDown && WiFi.STA.connected();
+  if (awaitingIp && !wifiAwaitingIp) {
+    wifiAwaitingIpSinceMs = millis();
+  }
+  wifiAwaitingIp = awaitingIp;
+  if (awaitingIp && (millis() - wifiAwaitingIpSinceMs) < WIFI_DHCP_GRACE) {
+    return;
+  }
+
+  if (wifiReconnectTimer.delayOnTrigger(linkDown, wifiRetryDelay)) {
     wifiReconnectTimer.delayReset();
 
     // B2: this used to give up after five attempts and reboot. A router that is
@@ -118,7 +156,6 @@ void checkWiFi() {
     beginWiFiStation();
     WiFi.hostname(config.wifi.hostname);
     MDNS.begin(config.wifi.hostname);
-    ESP_LOGI(TAG, "WiFi Mode STA - Trying connect to: %s (retry in %lu s)", config.wifi.ssid, wifiRetryDelay / 1000UL);
 
     // exponential backoff, capped - the cap is what keeps a device that comes
     // back hours later from waiting hours more before it notices
@@ -128,6 +165,10 @@ void checkWiFi() {
         wifiRetryDelay = WIFI_RECONNECT_MAX;
       }
     }
+
+    // Logged after the doubling. It used to print the delay that had just run
+    // out, which read as the wait for the next attempt and was one step short.
+    ESP_LOGI(TAG, "WiFi Mode STA - Trying connect to: %s (next retry in %lu s)", config.wifi.ssid, wifiRetryDelay / 1000UL);
   }
 }
 
