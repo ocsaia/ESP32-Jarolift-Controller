@@ -17,7 +17,11 @@ static char lastError[64] = "---";
 // aligned 32-bit accesses, volatile only to stop the compiler caching them
 static volatile unsigned long mqttRetryDelay = MQTT_RECONNECT;
 static volatile bool mqttFirstAttempt = true;
-static unsigned long mqttAttemptMs = 0;
+// Set by mqttCyclic() before it calls connect(), cleared by whichever callback
+// resolves the attempt - onMqttConnect() or onMqttDisconnect(), both on the
+// AsyncTCP task. Only an attempt that is still pending can be stalled.
+static volatile bool mqttConnectPending = false;
+static unsigned long mqttAttemptMs = 0; // loop() only
 static muTimer mqttReconnectTimer;
 // Availability topic. Static duration because setWill() keeps the pointer.
 static char mqttStatusTopic[sizeof(config.mqtt.topic) + 16] = {0};
@@ -92,6 +96,7 @@ void onMqttMessage(char *topic, char *payload, AsyncMqttClientMessageProperties 
  * @return  none
  * *******************************************************************/
 void onMqttConnect(bool sessionPresent) {
+  mqttConnectPending = false;
   mqttRetryDelay = MQTT_RECONNECT; // a successful connect resets the backoff
   ESP_LOGI(TAG, "MQTT connected");
 
@@ -120,6 +125,9 @@ void onMqttConnect(bool sessionPresent) {
  * @return  none
  * *******************************************************************/
 void onMqttDisconnect(AsyncMqttClientDisconnectReason reason) {
+
+  // a failed attempt ends here too, so this resolves a pending connect as well
+  mqttConnectPending = false;
 
   switch (reason) {
   case AsyncMqttClientDisconnectReason::TCP_DISCONNECTED:
@@ -223,6 +231,7 @@ void mqttCyclic() {
     if (mqttFirstAttempt) {
       mqttFirstAttempt = false;
       mqttAttemptMs = millis();
+      mqttConnectPending = true;
       mqtt_client.connect();
       ESP_LOGI(TAG, "MQTT - connecting to broker");
     } else if (mqttReconnectTimer.delayOnTrigger(true, mqttRetryDelay)) {
@@ -233,19 +242,39 @@ void mqttCyclic() {
       // firing a callback when the async task cannot start or DNS fails outright.
       // The client then sits in CONNECTING for good. Rebooting used to be the
       // only way out of that; tearing the client down explicitly is the cheap one.
-      if (millis() - mqttAttemptMs > MQTT_CONNECT_STALL) {
-        ESP_LOGW(TAG, "MQTT - connect attempt did not resolve, forcing disconnect");
+      //
+      // Only a pending attempt can be wedged. This check used to look at the age
+      // of the last connect() call alone, which a successful connect never
+      // updates - and while connected this timer is not evaluated, so the first
+      // retry after a disconnect runs at once. Every ordinary disconnect after a
+      // session longer than 30 s therefore logged "did not resolve" at the very
+      // moment Home Assistant went unavailable, and read as the cause of it.
+      //
+      // The client ignores connect() while an attempt is pending, but the call
+      // below still restamps mqttAttemptMs, so with the backoff (10, 20, 40 s) a
+      // wedged attempt is forced down on the third retry, about 70 s in - hence
+      // no duration in the message.
+      //
+      // Known limit, older than this check: while the TCP handshake is still in
+      // flight AsyncTCP has not taken the lwIP pcb yet, so close(true) closes
+      // nothing and runs no callback, and that pcb fails later on its own, into
+      // the next attempt. See IMPROVEMENT-PLAN.md.
+      if (mqttConnectPending && millis() - mqttAttemptMs > MQTT_CONNECT_STALL) {
+        ESP_LOGW(TAG, "MQTT - connect attempt still unresolved, forcing disconnect");
         mqtt_client.disconnect(true);
       }
 
       mqttAttemptMs = millis();
+      mqttConnectPending = true;
       mqtt_client.connect();
-      ESP_LOGI(TAG, "MQTT - retry (next in %lu s)", mqttRetryDelay / 1000UL);
 
       if (mqttRetryDelay < MQTT_RECONNECT_MAX) {
         unsigned long next = mqttRetryDelay * 2;
         mqttRetryDelay = (next > MQTT_RECONNECT_MAX) ? MQTT_RECONNECT_MAX : next;
       }
+      // Logged after the doubling. It used to print the delay that had just run
+      // out, which read as the wait for the next attempt and was one step short.
+      ESP_LOGI(TAG, "MQTT - retry (next in %lu s)", mqttRetryDelay / 1000UL);
     }
   }
 
