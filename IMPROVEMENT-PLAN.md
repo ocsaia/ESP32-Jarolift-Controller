@@ -629,6 +629,26 @@ reuses the same station config. The cost is a full scan, about 2 s, per
 (re)connect. Branch `fix/wifi-strongest-ap`. Builds warning-free; the AP choice
 itself can only be confirmed on the device.
 
+### D10 — MQTT keepalive of 10 s drops the session on a short stall · `done`
+
+Not in the original survey; found on the device after D9 moved it to a closer
+AP. Home Assistant showed every `sensor.jarolift_*` as unavailable about 37
+times a day (ocsaia.2), while the WiFi association stayed up and the device did
+not restart - the broker was publishing the last will.
+
+`mqttSetup()` set a keepalive of 10 s. The broker drops a client it has heard
+nothing from for 1.5x the keepalive (MQTT 3.1.1, 3.1.2.10), so 15 s of lost
+uplink frames - TCP retransmission backing off over a weak link gets there
+quickly - was enough. The device side is not what times out: AsyncMqttClient
+arms AsyncTCP's receive timeout with the keepalive only until CONNACK and then
+sets it to 0, and its own ping timeout is 2x the keepalive and is reset by every
+publish, which `messageCyclic()` sends every 10 s.
+
+Now `MQTT_KEEPALIVE` = 30 s in `include/config.h`: the broker waits 45 s. The
+cost is that a device that really disappeared shows as unavailable 30 s later.
+Branch `fix/mqtt-keepalive`. Builds warning-free. Whether it cuts the outage
+count can only be measured on the device, against the ~37/day baseline.
+
 ---
 
 ## E. Build & infrastructure
