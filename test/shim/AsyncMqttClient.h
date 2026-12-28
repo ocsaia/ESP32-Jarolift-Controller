@@ -12,6 +12,13 @@
  * Deliberately not a broker simulation: it never delivers anything, never
  * changes state on its own, and reports whatever connected state the test set.
  * Anything more would be testing this file instead of the firmware.
+ *
+ * For the reconnect logic in mqttCyclic() it counts connect() calls and forced
+ * disconnects, and it keeps the one piece of client state that logic depends
+ * on: like the real client, connect() starts an attempt only from the
+ * disconnected state and is ignored while one is pending, until the test plays
+ * the broker's answer through the registered callbacks or the firmware forces
+ * the client down.
  */
 
 #include <cstddef>
@@ -54,10 +61,31 @@ inline bool &fakeMqttConnected() {
   static bool c = true;
   return c;
 }
+inline int &fakeMqttConnectCalls() {
+  static int n = 0;
+  return n;
+}
+inline int &fakeMqttForcedDisconnects() {
+  static int n = 0;
+  return n;
+}
+inline bool &fakeMqttConnecting() {
+  static bool c = false;
+  return c;
+}
+// connect() calls that actually started an attempt
+inline int &fakeMqttAttempts() {
+  static int n = 0;
+  return n;
+}
 inline void fakeMqttReset() {
   fakeMqttPublished().clear();
   fakeMqttSubscribed().clear();
   fakeMqttConnected() = true;
+  fakeMqttConnectCalls() = 0;
+  fakeMqttForcedDisconnects() = 0;
+  fakeMqttConnecting() = false;
+  fakeMqttAttempts() = 0;
 }
 
 class AsyncMqttClient {
@@ -96,8 +124,19 @@ public:
   void onDisconnect(OnDisconnect cb) { disconnectCb = cb; }
   void onMessage(OnMessage cb) { messageCb = cb; }
 
-  void connect() {}
-  void disconnect(bool force = false) { (void)force; }
+  void connect() {
+    fakeMqttConnectCalls()++;
+    if (!fakeMqttConnected() && !fakeMqttConnecting()) {
+      fakeMqttConnecting() = true;
+      fakeMqttAttempts()++;
+    }
+  }
+  void disconnect(bool force = false) {
+    if (force) {
+      fakeMqttForcedDisconnects()++;
+      fakeMqttConnecting() = false;
+    }
+  }
   bool connected() const { return fakeMqttConnected(); }
 
   uint16_t subscribe(const char *topic, uint8_t qos) {

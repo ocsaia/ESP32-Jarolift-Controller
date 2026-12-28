@@ -53,6 +53,24 @@ misbehaves.
 
 ### New findings from review, not yet fixed
 
+- **The MQTT stall check can strand a TCP handshake** (found reviewing
+  `fix/mqtt-stall-check`, present since the check was added). AsyncTCP 3.3.6
+  only assigns `_pcb` in `_connected()`. While the handshake is still in flight
+  the lwIP pcb already carries the client as its callback argument, but
+  `close(true)` sees no `_pcb`, closes nothing and runs no callback. The forced
+  disconnect only resets AsyncMqttClient's state, the next `connect()` opens a
+  second pcb on the same `AsyncClient`, and when the first one finally fails its
+  error callback clears whatever `_pcb` is current. That can orphan the new
+  session and log a false disconnect. It takes a SYN that is neither answered
+  nor refused for 70 s or more, e.g. a broker host that is powered off.
+  The likely fix is at the source: AsyncMqttClient::connect() ignores the return
+  value of `AsyncClient::connect()`. Going back to DISCONNECTED and calling
+  `onDisconnect` when it returns false would make the stall check unnecessary.
+  That is a vendored-library change and needs its own branch.
+- `mqttRetryDelay` is doubled in `loop()` and reset by `onMqttConnect()` on the
+  AsyncTCP task without a lock. A CONNACK that lands between the read and the
+  write loses the reset, and the next backoff starts high. The window is
+  microseconds. Older than the branches above.
 - ~~`AsyncMqttClient::setWill()` stores the bare topic pointer~~ - fixed on
   `fix/mqtt-robustness`.
 - `lib_deps` pulls AsyncTCP twice (3.5.0 transitively via ESPAsyncWebServer,
@@ -679,6 +697,38 @@ only disconnects an *associated* station, so that path is log noise rather than
 a teardown (read from the core source; the driver itself is closed). Branch
 `fix/wifi-backoff-at-ip`. Builds warning-free; the behaviour on reconnect can
 only be confirmed on the device.
+
+### D12 — "connect attempt did not resolve" after every ordinary disconnect · `done`
+
+Found in the same device log: "MQTT - connect attempt did not resolve, forcing
+disconnect" appeared at exactly the moment of each Home Assistant outage, and
+read as their cause.
+
+The stall check in `mqttCyclic()` looked at the age of the last `connect()` call
+alone, and a successful connect never updates it. The reconnect timer is not
+evaluated while connected, so once it has run its input stays true and the
+first retry after a disconnect fires on the next `loop()` pass - and every
+session longer than 30 s therefore ended in a forced disconnect and the warning.
+The forced disconnect itself was harmless, the client was already down, but the
+message was false, and it also fired on ordinary refused attempts once the
+backoff spread them more than 30 s apart.
+
+`mqttConnectPending` is now set before `connect()` and cleared by
+`onMqttConnect()` or `onMqttDisconnect()`; only a pending attempt can be
+stalled. The timing of a real stall is unchanged: the client ignores `connect()`
+while an attempt is pending, but each retry still restamps the attempt time, so
+with the backoff a wedged attempt is forced down on the third retry, about 70 s
+in. The warning no longer quotes a duration, and the retry log line now prints
+the delay to the next attempt rather than the one that had just run out.
+
+`test/test_mqttconn` covers it, with a fake client that, like the real one,
+ignores `connect()` while an attempt is pending: an ended session is not taken
+for a stall, both for the first session after boot (retry after
+`MQTT_RECONNECT`) and later ones (retry at once); refused attempts never are; a
+wedged attempt survives the retries at 10 s and 30 s, is forced down at 70 s and
+followed by a real new attempt. Checked against three mutants: the old check
+fails the first two tests, no new attempt after the force and a zero threshold
+each fail the last. Branch `fix/mqtt-stall-check`. Builds warning-free.
 
 ---
 
