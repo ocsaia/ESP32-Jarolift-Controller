@@ -649,6 +649,37 @@ cost is that a device that really disappeared shows as unavailable 30 s later.
 Branch `fix/mqtt-keepalive`. Builds warning-free. Whether it cuts the outage
 count can only be measured on the device, against the ~37/day baseline.
 
+### D11 — WiFi retry drops a fresh association before DHCP · `done`
+
+Found in the device log of the same outages. On every recovery from a longer
+WiFi outage the log read "Connected to AP successfully!", one second later
+"WiFi-Disconnected" and a new attempt, which then stuck two seconds later.
+
+`onWiFiStationConnected()` reset the backoff to 30 s on association, but
+`wifi.connected` only turns true on `GOT_IP`, and the muTimer in `checkWiFi()`
+still measured from the previous attempt. An association more than 30 s after
+that attempt found the reset delay already elapsed, and the next `loop()` pass
+called `WiFi.begin()` between association and DHCP. Arduino-ESP32 3.x
+(`STAClass::connect()`) disconnects an associated station before it connects
+again, so the fresh link went straight down.
+
+`checkWiFi()` now resets the backoff itself, once the station has an address,
+which also leaves the delay owned by one task. On top of that it does not retry
+while the station is associated without an address (`WiFi.STA.connected()`, the
+core's event-group bit), for at most `WIFI_DHCP_GRACE` = 15 s, so an association
+that lands just before the timer runs out is not dropped either, and a lost
+lease is still retried - after the grace plus the backoff, 45 s instead of 30 s,
+because the timer is not evaluated during the grace. The retry log line now prints the delay to the next
+attempt; it printed the one that had just run out.
+
+Not changed: the core's own auto-reconnect still runs alongside `checkWiFi()`.
+When a retry lands while the core is mid-connect and not yet associated, the
+driver rejects it with "sta is connecting, return error"; `STAClass::connect()`
+only disconnects an *associated* station, so that path is log noise rather than
+a teardown (read from the core source; the driver itself is closed). Branch
+`fix/wifi-backoff-at-ip`. Builds warning-free; the behaviour on reconnect can
+only be confirmed on the device.
+
 ---
 
 ## E. Build & infrastructure

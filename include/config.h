@@ -13,6 +13,7 @@ General Configuration
 
 #define WIFI_RECONNECT 30000     // First delay between wifi reconnection tries
 #define WIFI_RECONNECT_MAX 300000 // Backoff cap for wifi reconnection tries
+#define WIFI_DHCP_GRACE 15000     // An association gets this long to obtain an address before a retry may drop it
 #define MQTT_RECONNECT 10000     // First delay between mqtt reconnection tries
 #define MQTT_RECONNECT_MAX 300000 // Backoff cap for mqtt reconnection tries
 #define MQTT_CONNECT_STALL 30000  // A connect attempt that has not resolved by now is wedged
