@@ -758,6 +758,33 @@ not in the callback; several events between two passes report the last one,
 once; a refused attempt and an ended session are told apart, with the session's
 length. Branch `feat/log-disconnect-reasons`. Builds warning-free.
 
+### D14 — WebUI shows "no connection" on a healthy controller · `done`
+
+The red "no connection" bar at the bottom of the WebUI kept appearing. The
+firmware sends a WebSocket heartbeat every 3 s from `loop()` (EspWebUI v0.0.4,
+`EspWebUI::loop()`), and EspWebUI's browser code closes the socket and shows the
+bar after 5 s without one - 2 s of slack. A single SHADE command blocks `loop()`
+for about 2.3 s and unlearn for about 5 s, and a short stall on a weak WiFi link
+does the same, so the bar did not need a fault to appear.
+
+`web/js/user.js` now replaces EspWebUI's `resetHeartbeat()` with one that waits
+15 s: the longest `loop()` block the 10 s task watchdog lets through, plus one
+heartbeat interval. It works because `user.js` loads after `lib.js` and the
+later top-level function declaration wins; checked in Node by loading the
+generated `web/output/lib.js` and `user.js` as two scripts in one global (15000
+ms armed with the override, 5000 ms without). It depends on the library keeping
+that function's name and the `ws` / `heartbeatTimeout` variables - check it on
+an EspWebUI upgrade, or move the value into the library.
+
+Not changed, but a second way to the same bar: AsyncTCP's ACK timeout
+(`CONFIG_ASYNC_TCP_MAX_ACK_TIME=5000` in `platformio.ini`) makes
+`AsyncWebSocketClient::_onTimeout()` close the socket with `close(true)`. It
+measures from the last successful send while data is unacknowledged, so with a
+heartbeat every 3 s it can only fire when sending stops for 5 s - `loop()` held
+by a radio command on a link that is also stalling. If the bar still shows after
+this change, that is the next suspect. Branch `fix/webui-heartbeat-tolerance`.
+Builds warning-free; the bar itself can only be watched on the device.
+
 ---
 
 ## E. Build & infrastructure

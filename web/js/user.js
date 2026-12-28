@@ -178,3 +178,29 @@ function toggleTimeInputs(selectElement) {
     offsetInput.style.display = "block";
   }
 }
+
+// Heartbeat tolerance. EspWebUI's lib.js (v0.0.4) closes the WebSocket and shows
+// the "no connection" bar after 5 s without a heartbeat, but the firmware sends
+// one every 3 s from loop() - 2 s of slack. One shutter command blocks loop()
+// for longer than that (SHADE transmits for about 2.3 s, unlearn runs about
+// 5 s), and so does a short stall on a weak WiFi link, so the bar kept showing
+// on a healthy controller. 15 s covers the longest loop() block the 10 s task
+// watchdog lets through, plus one heartbeat interval; a controller that is
+// really gone is reported 10 s later than before.
+//
+// This replaces the library's function of the same name: user.js loads after
+// lib.js, and the later top-level function declaration wins. lib.js calls it by
+// name from ws.onopen and on every heartbeat, and its WebSocket is only opened
+// on DOMContentLoaded, after both scripts have run. If EspWebUI renames the
+// function or the two variables below, this silently stops applying - check it
+// when the library is upgraded.
+const HEARTBEAT_TIMEOUT_MS = 15000;
+
+function resetHeartbeat() {
+  clearTimeout(heartbeatTimeout);
+  heartbeatTimeout = setTimeout(() => {
+    console.warn("No heartbeat received, reconnecting...");
+    ws.close();
+    showReloadBar();
+  }, HEARTBEAT_TIMEOUT_MS);
+}
