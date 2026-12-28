@@ -1,4 +1,24 @@
-# v1.9.0-ocsaia.2
+# v1.9.0-ocsaia.3
+
+## changes since v1.9.0-ocsaia.2
+
+Connection stability. ocsaia.2 lost its MQTT session about 37 times a day while
+the WiFi link stayed up; these address the causes found in the code. Their
+effect still has to be measured on the device.
+
+- [FIX] MQTT keepalive 10 s -> 30 s. The broker dropped the session, and Home
+  Assistant marked every entity unavailable, after 15 s of lost frames; it now
+  waits 45 s. A controller that really goes away shows as unavailable 30 s
+  later than before. (IMPROVEMENT-PLAN.md D10)
+- [FIX] A WiFi reconnect no longer drops a fresh association before DHCP has
+  assigned an address; the retry backoff restarts once it has. (D11)
+- [FIX] No more false "connect attempt did not resolve, forcing disconnect"
+  after an ordinary MQTT disconnect. (D12)
+- [NEW] The device log says why a connection ended: MQTT reason, session
+  length and whether the network link was up; the WiFi driver's reason code.
+  (D13)
+- [FIX] WebUI: the "no connection" bar now waits 15 s for a heartbeat instead
+  of 5 s, so a shutter command no longer triggers it. (D14)
 
 ## changes since v1.9.0-ocsaia.1
 
