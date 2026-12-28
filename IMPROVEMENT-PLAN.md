@@ -785,6 +785,27 @@ by a radio command on a link that is also stalling. If the bar still shows after
 this change, that is the next suspect. Branch `fix/webui-heartbeat-tolerance`.
 Builds warning-free; the bar itself can only be watched on the device.
 
+### D15 — a web OTA that stops half-way leaves the controller stuck · `done`
+
+Found flashing ocsaia.3 on 2026-12-28: two uploads from the WebUI in a row
+logged `webOTA started`, the browser dropped off about 15 s later, and nothing
+followed - no `OTA Update complete`, no error, no restart. EspWebUI's upload
+handler (v0.0.4, `handleDoUpdate()`) only calls back on begin, progress, finish
+and error; an upload that simply stops reaches neither of the last two. The
+`OTA_BEGIN` branch in `webUISetup()` had already turned off the loop-task
+watchdog and set `ota.isActive()`, which stops `webUIupdates()` refreshing the
+page, and nothing ever undid either. `Update` kept the half-written image, so
+the next upload failed in `Update.begin()` ("already running") until a restart.
+
+`webUICyclic()` now gives up an upload that has reported nothing for 30 s: it
+clears the OTA mark, turns the watchdog back on (not in setup mode, where it is
+never on) and opens the failure dialog. It does not touch `Update` - that would
+race the AsyncTCP task writing the image. Instead `OTA_BEGIN`, which runs on
+that task just before `Update.begin()`, aborts an abandoned `Update`, unless
+another update (ArduinoOTA, GitHub) is marked active. Why the uploads stopped is
+not established. Branch `fix/ota-abort-recovery`. Builds warning-free; the
+recovery itself can only be confirmed on the device.
+
 ---
 
 ## E. Build & infrastructure

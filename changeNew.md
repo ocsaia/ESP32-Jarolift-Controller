@@ -1,4 +1,11 @@
-# v1.9.0-ocsaia.3
+# v1.9.0-ocsaia.4
+
+## changes since v1.9.0-ocsaia.3
+
+- [FIX] A firmware upload from the WebUI that stops half-way no longer leaves
+  the controller stuck with its watchdog off and the WebUI frozen: after 30 s
+  without data the upload is given up and the failure dialog opens, and the
+  next upload works without a restart. (IMPROVEMENT-PLAN.md D15)
 
 ## changes since v1.9.0-ocsaia.2
 
