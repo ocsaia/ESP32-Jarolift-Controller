@@ -12,7 +12,21 @@
 static AsyncMqttClient mqtt_client;
 static bool bootUpMsgDone, setupDone = false;
 static const char *TAG = "MQTT"; // LOG TAG
+// written and read by loop() only - see mqttReportDisconnects()
 static char lastError[64] = "---";
+// What the callbacks record about a session for mqttReportDisconnects() to log.
+// They must not log themselves - ESP_LOGx writes the shared log ring and the
+// telnet stream, which belong to loop() - so they only record, under this
+// spinlock so the fields of one event are read together. Same pattern as the
+// drop count in cmdQueue.cpp.
+static portMUX_TYPE mqttEventMux = portMUX_INITIALIZER_UNLOCKED;
+// volatile: read outside the critical section as a cheap "anything new?" test
+static volatile uint32_t mqttDisconnectCount = 0;
+static AsyncMqttClientDisconnectReason mqttDisconnectReason = AsyncMqttClientDisconnectReason::TCP_DISCONNECTED;
+static bool mqttSessionUp = false;      // between onMqttConnect() and onMqttDisconnect()
+static uint32_t mqttSessionStartMs = 0; // when the current session came up
+static uint32_t mqttLastSessionMs = 0;  // length of the session the last disconnect ended
+static bool mqttLastHadSession = false; // false: the last disconnect ended a failed attempt
 // written from the AsyncTCP task in onMqttConnect(), read from loop() - both are
 // aligned 32-bit accesses, volatile only to stop the compiler caching them
 static volatile unsigned long mqttRetryDelay = MQTT_RECONNECT;
@@ -98,6 +112,10 @@ void onMqttMessage(char *topic, char *payload, AsyncMqttClientMessageProperties 
 void onMqttConnect(bool sessionPresent) {
   mqttConnectPending = false;
   mqttRetryDelay = MQTT_RECONNECT; // a successful connect resets the backoff
+  portENTER_CRITICAL(&mqttEventMux);
+  mqttSessionUp = true;
+  mqttSessionStartMs = millis();
+  portEXIT_CRITICAL(&mqttEventMux);
   ESP_LOGI(TAG, "MQTT connected");
 
   // Birth message, retained so it survives a Home Assistant restart, and
@@ -121,7 +139,13 @@ void onMqttConnect(bool sessionPresent) {
 /**
  * *******************************************************************
  * @brief   callback function if MQTT gets disconnected
- * @param   none
+ * @details Runs in the AsyncTCP task - or in loop(), when mqttCyclic() forces
+ *          down an attempt whose TCP connection is already up - so it only
+ *          records the event, and mqttReportDisconnects() formats and logs
+ *          it. It used to write lastError here, a string loop() reads for the
+ *          WebUI, and logged nothing, so the reason a session ended never
+ *          reached the device log.
+ * @param   reason
  * @return  none
  * *******************************************************************/
 void onMqttDisconnect(AsyncMqttClientDisconnectReason reason) {
@@ -129,31 +153,90 @@ void onMqttDisconnect(AsyncMqttClientDisconnectReason reason) {
   // a failed attempt ends here too, so this resolves a pending connect as well
   mqttConnectPending = false;
 
+  uint32_t now = millis();
+  portENTER_CRITICAL(&mqttEventMux);
+  mqttDisconnectReason = reason;
+  mqttLastHadSession = mqttSessionUp;
+  mqttLastSessionMs = mqttSessionUp ? now - mqttSessionStartMs : 0;
+  mqttSessionUp = false;
+  mqttDisconnectCount++;
+  portEXIT_CRITICAL(&mqttEventMux);
+}
+
+/**
+ * *******************************************************************
+ * @brief   text for a disconnect reason, as the WebUI shows it
+ * @param   reason
+ * @return  static string
+ * *******************************************************************/
+static const char *mqttReasonText(AsyncMqttClientDisconnectReason reason) {
   switch (reason) {
   case AsyncMqttClientDisconnectReason::TCP_DISCONNECTED:
-    snprintf(lastError, sizeof(lastError), "TCP DISCONNECTED");
-    break;
+    return "TCP DISCONNECTED";
   case AsyncMqttClientDisconnectReason::MQTT_UNACCEPTABLE_PROTOCOL_VERSION:
-    snprintf(lastError, sizeof(lastError), "MQTT UNACCEPTABLE PROTOCOL VERSION");
-    break;
+    return "MQTT UNACCEPTABLE PROTOCOL VERSION";
   case AsyncMqttClientDisconnectReason::MQTT_IDENTIFIER_REJECTED:
-    snprintf(lastError, sizeof(lastError), "MQTT IDENTIFIER REJECTED");
-    break;
+    return "MQTT IDENTIFIER REJECTED";
   case AsyncMqttClientDisconnectReason::MQTT_SERVER_UNAVAILABLE:
-    snprintf(lastError, sizeof(lastError), "MQTT SERVER UNAVAILABLE");
-    break;
+    return "MQTT SERVER UNAVAILABLE";
   case AsyncMqttClientDisconnectReason::MQTT_MALFORMED_CREDENTIALS:
-    snprintf(lastError, sizeof(lastError), "MQTT MALFORMED CREDENTIALS");
-    break;
+    return "MQTT MALFORMED CREDENTIALS";
   case AsyncMqttClientDisconnectReason::MQTT_NOT_AUTHORIZED:
-    snprintf(lastError, sizeof(lastError), "MQTT NOT AUTHORIZED");
-    break;
+    return "MQTT NOT AUTHORIZED";
   case AsyncMqttClientDisconnectReason::TLS_BAD_FINGERPRINT:
-    snprintf(lastError, sizeof(lastError), "TLS BAD FINGERPRINT");
-    break;
+    return "TLS BAD FINGERPRINT";
   default:
-    snprintf(lastError, sizeof(lastError), "UNKNOWN ERROR");
-    break;
+    return "UNKNOWN ERROR";
+  }
+}
+
+/**
+ * *******************************************************************
+ * @brief   log what onMqttDisconnect() recorded, from loop()
+ * @details TCP DISCONNECTED covers both ends: the broker closing the session
+ *          (its keepalive running out, for one) and the connection failing.
+ *          Which side closed is in the broker's log, not here. What this adds
+ *          is when, how long the session had lasted, and whether the network
+ *          link was still up at that moment - an MQTT drop on a live WiFi link
+ *          is a different problem from a WiFi drop.
+ * @param   none
+ * @return  none
+ * *******************************************************************/
+static void mqttReportDisconnects() {
+  if (mqttDisconnectCount == 0) {
+    return;
+  }
+
+  portENTER_CRITICAL(&mqttEventMux);
+  uint32_t count = mqttDisconnectCount;
+  AsyncMqttClientDisconnectReason reason = mqttDisconnectReason;
+  bool hadSession = mqttLastHadSession;
+  uint32_t sessionMs = mqttLastSessionMs;
+  mqttDisconnectCount = 0;
+  portEXIT_CRITICAL(&mqttEventMux);
+
+  snprintf(lastError, sizeof(lastError), "%s", mqttReasonText(reason));
+
+  char link[32];
+  if (eth.connected) {
+    snprintf(link, sizeof(link), "ethernet up");
+  } else if (wifi.connected) {
+    snprintf(link, sizeof(link), "WiFi up, %d dBm", (int)WiFi.RSSI());
+  } else {
+    snprintf(link, sizeof(link), "network down");
+  }
+
+  // more than one between two loop() passes only happens while loop() is
+  // blocked, by a radio command for example; the last one is the one reported
+  char more[24] = "";
+  if (count > 1) {
+    snprintf(more, sizeof(more), " (%lu events)", (unsigned long)count);
+  }
+
+  if (hadSession) {
+    ESP_LOGW(TAG, "MQTT disconnected after %lu s: %s (%s)%s", (unsigned long)(sessionMs / 1000UL), lastError, link, more);
+  } else {
+    ESP_LOGW(TAG, "MQTT connect attempt failed: %s (%s)%s", lastError, link, more);
   }
 }
 
@@ -215,6 +298,9 @@ void mqttCyclic() {
 
   // incoming messages are dispatched by cmdQueueCyclic() in loop(), so that one
   // queue and one drain point serve both the mqtt and the webUI producer
+
+  // first, so a disconnect is logged before the retry it causes
+  mqttReportDisconnects();
 
   // call setup when connection is established
   if (config.mqtt.enable && !setupMode && !setupDone && (eth.connected || wifi.connected)) {

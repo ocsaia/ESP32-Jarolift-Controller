@@ -27,6 +27,16 @@ static muTimer wifiReconnectTimer = muTimer(); // timer for reconnect delay
 static unsigned long wifiRetryDelay = WIFI_RECONNECT;
 static uint32_t wifiAwaitingIpSinceMs = 0; // when checkWiFi() first saw an association without an address
 static bool wifiAwaitingIp = false;
+// What onWiFiStationDisconnected() records for reportWiFiDisconnects() to log.
+// The callback runs in the Arduino event task and must not log - ESP_LOGx
+// writes the shared log ring and the telnet stream, which belong to loop() - so
+// it counts under this spinlock instead. Same pattern as cmdQueue.cpp.
+static portMUX_TYPE wifiEventMux = portMUX_INITIALIZER_UNLOCKED;
+// volatile: read outside the critical section as a cheap "anything new?" test
+static volatile uint32_t wifiDisconnectCount = 0;
+static volatile uint32_t wifiLostIpCount = 0;
+static uint8_t wifiDisconnectReason = 0; // wifi_err_reason_t of the last disconnect
+
 static const char *TAG = "SETUP"; // LOG TAG
 
 /**
@@ -63,7 +73,55 @@ void onWiFiStationConnected(WiFiEvent_t event, WiFiEventInfo_t info) {
  * *******************************************************************/
 void onWiFiStationDisconnected(WiFiEvent_t event, WiFiEventInfo_t info) {
   wifi.connected = false;
-  ESP_LOGI(TAG, "WiFi-Disconnected");
+
+  // Logged by reportWiFiDisconnects() in loop(), with the reason code the
+  // driver gives. It used to log a bare "WiFi-Disconnected" from here, which
+  // said nothing about why - and the core's own line with the reason is not
+  // compiled into this firmware.
+  portENTER_CRITICAL(&wifiEventMux);
+  if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    wifiDisconnectReason = info.wifi_sta_disconnected.reason;
+    wifiDisconnectCount++;
+  } else {
+    wifiLostIpCount++;
+  }
+  portEXIT_CRITICAL(&wifiEventMux);
+}
+
+/**
+ * *******************************************************************
+ * @brief   log what onWiFiStationDisconnected() recorded, from loop()
+ * @details The reason code is what tells the cases apart - for example
+ *          200 BEACON_TIMEOUT (the AP stopped being heard), 201 NO_AP_FOUND,
+ *          8 ASSOC_LEAVE (this side disconnected; a retry while associated
+ *          does that). During an outage the core keeps retrying on its own,
+ *          and every failed try is one event - about every 20 s in the device
+ *          log.
+ * @param   none
+ * @return  none
+ * *******************************************************************/
+static void reportWiFiDisconnects() {
+  if (wifiDisconnectCount == 0 && wifiLostIpCount == 0) {
+    return;
+  }
+
+  portENTER_CRITICAL(&wifiEventMux);
+  uint32_t count = wifiDisconnectCount;
+  uint32_t lostIp = wifiLostIpCount;
+  uint8_t reason = wifiDisconnectReason;
+  wifiDisconnectCount = 0;
+  wifiLostIpCount = 0;
+  portEXIT_CRITICAL(&wifiEventMux);
+
+  if (count == 1) {
+    ESP_LOGI(TAG, "WiFi-Disconnected, reason %u (%s)", reason, WiFi.STA.disconnectReasonName((wifi_err_reason_t)reason));
+  } else if (count > 1) {
+    ESP_LOGI(TAG, "WiFi-Disconnected %lu times, last reason %u (%s)", (unsigned long)count, reason,
+             WiFi.STA.disconnectReasonName((wifi_err_reason_t)reason));
+  }
+  if (lostIp != 0) {
+    ESP_LOGI(TAG, "WiFi lost its IP address");
+  }
 }
 
 /**
@@ -107,6 +165,9 @@ static void beginWiFiStation() {
  * @return  none
  * *******************************************************************/
 void checkWiFi() {
+
+  // first, so a disconnect is logged before the retry it causes
+  reportWiFiDisconnects();
 
   // Ethernet is also not connected - so we need to establish WiFi
   bool linkDown = !wifi.connected && !eth.connected;

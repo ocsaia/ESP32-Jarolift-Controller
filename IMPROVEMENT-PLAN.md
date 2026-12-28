@@ -730,6 +730,34 @@ followed by a real new attempt. Checked against three mutants: the old check
 fails the first two tests, no new attempt after the force and a zero threshold
 each fail the last. Branch `fix/mqtt-stall-check`. Builds warning-free.
 
+### D13 — why a session ended never reaches the log · `done`
+
+Needed to measure D10-D12 on the device. `onMqttDisconnect()` wrote the reason
+into `lastError` - a string `loop()` reads for the WebUI, written from the
+AsyncTCP task - and logged nothing. `onWiFiStationDisconnected()` logged a bare
+"WiFi-Disconnected" without the driver's reason code, and the core's own line
+with the code is not compiled into this firmware (checked: the string is not in
+the binary). AsyncMqttClient's own warnings, its ping timeout included, are
+compiled out too.
+
+Both callbacks now only record, under a `portMUX` spinlock, the same pattern as
+the drop count in `cmdQueue.cpp`; `mqttCyclic()` and `checkWiFi()` log it from
+`loop()`:
+
+    MQTT disconnected after 5423 s: TCP DISCONNECTED (WiFi up, -58 dBm)
+    MQTT connect attempt failed: MQTT NOT AUTHORIZED (WiFi up, -60 dBm)
+    WiFi-Disconnected, reason 200 (BEACON_TIMEOUT)
+
+`lastError` is now written and read by `loop()` only. Still not visible from the
+device: which side closed a TCP DISCONNECTED. The broker's log has that ("exceeded
+timeout" is its keepalive running out). The "Connected to AP" and "MQTT
+connected" lines are still logged from their callbacks, as before.
+
+`test/test_mqttconn` covers the hand-over: the reason is formatted in `loop()`,
+not in the callback; several events between two passes report the last one,
+once; a refused attempt and an ended session are told apart, with the session's
+length. Branch `feat/log-disconnect-reasons`. Builds warning-free.
+
 ---
 
 ## E. Build & infrastructure
